@@ -3,13 +3,13 @@
 // Collapses overlapping time intervals into a non-overlapping, contiguous
 // timeline using top-down priority (lowest Rank wins).
 //
-// PARAMETERS (column-name strings — the actual column names in SourceTable)
+// PARAMETERS (column-name strings -- the actual column names in SourceTable)
 //   SourceTable     : the input table
 //   EmpIDCol        : employee / entity identifier column
 //   TrackingDateCol : logical date anchor for the shift
 //   StartCol        : interval start datetime column
 //   StopCol         : interval stop  datetime column  [Start, Stop) closed-open
-//   RankCol         : integer priority — lower number = higher priority
+//   RankCol         : integer priority -- lower number = higher priority
 //   DurationCol     : system-calculated duration in minutes (used for auto-fix
 //                     and recalculated for every squashed output segment)
 //
@@ -28,7 +28,7 @@
 //   True intra-query parallelism is not available in M. To parallelise across
 //   partitions, split SourceTable into N partition queries (respecting group-key
 //   boundaries), call this function on each independently, then Table.Combine.
-//   No UID coordination is needed — UIDs are internal and dropped before return.
+//   No UID coordination is needed -- UIDs are internal and dropped before return.
 // ─────────────────────────────────────────────────────────────────────────────
 
 let
@@ -55,7 +55,7 @@ let
 
         // ── LAYER 1A: buffer source, assign internal _UID, split ─────────────
         // Buffer before the split prevents the source from being scanned twice.
-        // _UID is internal — it is dropped from the output in Layer 3.
+        // _UID is internal -- it is dropped from the output in Layer 3.
         Buffered     = Table.Buffer(
                          Table.AddIndexColumn(SourceChecked, "_UID", 0, 1, Int64.Type)),
         CoreColNames = List.Combine({RequiredCols, {"_UID"}}),
@@ -92,7 +92,7 @@ let
                                                        StartCol, StopCol, DurationCol}))
                         else CoreTable,
 
-        // Add _EffectiveStop — the stop value used by the event scan.
+        // Add _EffectiveStop -- the stop value used by the event scan.
         //   Valid rows:  _EffectiveStop = StopCol (unchanged)
         //   Auto-fixed:  _EffectiveStop = StartCol + DurationCol minutes
         // DurationCol is assumed to be numeric minutes (matching the output convention).
@@ -141,7 +141,7 @@ let
                           }
                         )),
 
-            // State scan — O(2 × segments).
+            // State scan -- O(2 × segments).
             // Segs accumulates single-element wrapper lists to avoid O(k²)
             // list-copy cascade; List.Combine flattens them in one pass at the end.
             InitState  = [Active = {}, LastTime = null, Segs = {}],
@@ -155,7 +155,7 @@ let
                     erank = ev{2},
                     euid  = ev{3},
 
-                    // STEP A — emit segment for [LastTime, ts) if time advanced
+                    // STEP A -- emit segment for [LastTime, ts) if time advanced
                     TimeAdv = st[LastTime] <> null and ts > st[LastTime],
                     NewSegs =
                         if not TimeAdv then
@@ -184,13 +184,13 @@ let
                                 Duration.TotalMinutes(ts - st[LastTime])
                             }}},
 
-                    // STEP B — advance LastTime
+                    // STEP B -- advance LastTime
                     NewLastTime =
                         if st[LastTime] = null or ts > st[LastTime]
                         then ts
                         else st[LastTime],
 
-                    // STEP C — update Active list
+                    // STEP C -- update Active list
                     NewActive =
                         if etype = 1
                         then st[Active] & {{erank, euid}}          // Start: add
@@ -218,8 +218,8 @@ let
             each Table.FromRows(
                 [_SegList],
                 type table [
-                    _s_start   = any,        // datetime/datetimezone — from source
-                    _s_stop    = any,        // datetime/datetimezone — from source
+                    _s_start   = any,        // datetime/datetimezone -- from source
+                    _s_stop    = any,        // datetime/datetimezone -- from source
                     _s_rank    = Int64.Type,
                     _SourceUID = Int64.Type,
                     _s_dur     = number
@@ -250,7 +250,7 @@ let
         // Drop internal tracking columns (_SourceUID from squash, _UID from sidecar join).
         Cleaned = Table.RemoveColumns(Renamed, {"_SourceUID", "_UID"}),
 
-        // Restore original column order — output has the same schema as SourceTable.
+        // Restore original column order -- output has the same schema as SourceTable.
         // Gap rows have null for any columns that came from SidecarInternal.
         SquashedTable = Table.SelectColumns(Cleaned, Table.ColumnNames(SourceTable))
     in
