@@ -190,62 +190,84 @@ The function processes your data through three distinct layers. Each layer has o
 │  1a. Guard:  Are all required columns present?                      │
 │              Missing any? ──→ ERROR with names listed               │
 │                                                                     │
-│  1b. Buffer & Split:                                                │
-│       ┌──────────────────┐    ┌──────────────────────┐              │
-│       │ Core Table       │    │ Sidecar Table         │             │
-│       │ EmpID, Date,     │    │ _UID, SegName,        │             │
-│       │ Start, Stop,     │    │ CostCode, ...         │             │
-│       │ Rank, Duration,  │    │ (all extra columns)   │             │
-│       │ _UID             │    │                        │             │
-│       └────────┬─────────┘    └───────────┬──────────┘              │
-│                │                          │ (held for Layer 3)       │
-│                ▼                          │                          │
-│  1c. Duration Guard + Derive Stop:       │                          │
-│       Duration null/0? ─→ ERROR          │                          │
-│       Otherwise: Stop = Start + Duration │                          │
-│                │                          │                          │
-└────────────────┼──────────────────────────┼─────────────────────────┘
-                 │                          │
-                 ▼                          │
-┌────────────────────────────────────────── │ ────────────────────────┐
-│  LAYER 2: EVENT SCAN                     │                          │
-│                                           │                          │
-│  2a. Sort by EmpID + Date                │                          │
-│  2b. Group by EmpID + Date (streaming)   │                          │
-│  2c. Per group: sweep-line event scan    │                          │
-│       (see detailed diagram below)        │                          │
-│                │                          │                          │
-│           Squashed segments               │                          │
-│           (Start, Stop, Rank,             │                          │
-│            _SourceUID, Duration)           │                          │
-└────────────────┼──────────────────────────┼─────────────────────────┘
-                 │                          │
-                 ▼                          │
-┌────────────────────────────────────────── │ ────────────────────────┐
-│  LAYER 3: REASSEMBLY                     │                          │
-│                                           │                          │
-│  3a. Expand grouped results into         │                          │
-│      a flat table                         │                          │
-│                                           │                          │
-│  3b. Left-join sidecar ◄─────────────────┘                          │
-│      (match _SourceUID to _UID)                                     │
-│      Gap rows get null for all extras                               │
-│                                                                     │
-│  3c. Drop internal columns (_UID, _SourceUID)                       │
-│  3d. Restore original column order                                  │
-│                                                                     │
-└────────────────────────────┬────────────────────────────────────────┘
+│  1b. Capture column types from source table ─────────────────┐      │
+│      (stored for reapplication in Layer 3)                   │      │
+│                                                              │      │
+│  1c. Buffer & Split:                                         │      │
+│       ┌──────────────────┐    ┌──────────────────────┐       │      │
+│       │ Core Table       │    │ Sidecar Table         │      │      │
+│       │ EmpID, Date,     │    │ _UID, SegName,        │      │      │
+│       │ Start, Stop,     │    │ CostCode, ...         │      │      │
+│       │ Rank, Duration,  │    │ (all extra columns)   │      │      │
+│       │ _UID             │    │                        │      │      │
+│       └────────┬─────────┘    └───────────┬──────────┘       │      │
+│                │                          │ (held for L3)    │      │
+│                ▼                          │                  │      │
+│  1d. Duration Guard + Derive Stop:       │                  │      │
+│       Duration null/0? ─→ ERROR          │                  │      │
+│       Otherwise: Stop = Start + Duration │                  │      │
+│                │                          │                  │      │
+└────────────────┼──────────────────────────┼──────────────────┼──────┘
+                 │                          │            Types │
+                 ▼                          │                  │
+┌────────────────────────────────────────── │ ─────────────── │ ──────┐
+│  LAYER 2: EVENT SCAN                     │                  │       │
+│                                           │                  │       │
+│  2a. Sort by EmpID + Date                │                  │       │
+│  2b. Group by EmpID + Date (streaming)   │                  │       │
+│  2c. Per group: sweep-line event scan    │                  │       │
+│       (see detailed diagram below)        │                  │       │
+│                │                          │                  │       │
+│  2d. Merge consecutive segments with     │                  │       │
+│       the same winning source row.        │                  │       │
+│       Lower-priority events starting/     │                  │       │
+│       stopping underneath can split the   │                  │       │
+│       winner into pieces — this step      │                  │       │
+│       recombines them into one row.       │                  │       │
+│                │                          │                  │       │
+│           Merged segments                 │                  │       │
+│           (Start, Stop, Rank,             │                  │       │
+│            _SourceUID, Duration)           │                  │       │
+└────────────────┼──────────────────────────┼──────────────────┼──────┘
+                 │                          │                  │
+                 ▼                          │                  │
+┌────────────────────────────────────────── │ ─────────────── │ ──────┐
+│  LAYER 3: REASSEMBLY                     │                  │       │
+│                                           │                  │       │
+│  3a. Expand grouped results into         │                  │       │
+│      a flat table                         │                  │       │
+│                                           │                  │       │
+│  3b. Left-join sidecar ◄─────────────────┘                  │       │
+│      (match _SourceUID to _UID)                              │       │
+│      Gap rows get null for all extras                        │       │
+│                                                              │       │
+│  3c. Rename internal columns back to                         │       │
+│      caller's original column names                          │       │
+│                                                              │       │
+│  3d. Drop internal columns (_UID, _SourceUID)                │       │
+│                                                              │       │
+│  3e. Restore original column order                           │       │
+│                                                              │       │
+│  3f. Filter out gap rows (Rank=9999)                         │       │
+│      if Options[ShowGaps] = false                            │       │
+│      (default: gaps kept)                                    │       │
+│                                                              │       │
+│  3g. Reapply source column types ◄───────────────────────────┘       │
+│      (Int64, DateTime, etc. preserved from input)                    │
+│                                                                      │
+└────────────────────────────┬─────────────────────────────────────────┘
                              │
                              ▼
 ┌─────────────────────────────────────────────────────────────────────┐
 │                       SQUASHED OUTPUT TABLE                         │
-│  Same columns as input, same order. Every minute accounted once.   │
+│  Same columns as input, same order, same types.                    │
+│  Every minute accounted once.                                      │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
 ### Layer 1: Preparation
 
-**What it does:** Validates, buffers, splits, and derives Stop times from Duration.
+**What it does:** Validates, captures types, buffers, splits, and derives Stop times from Duration.
 
 ```text
 Input Table
@@ -259,6 +281,14 @@ Input Table
                │ All present
                ▼
 ┌──────────────────────────────┐
+│ Capture Column Types         │    Reads each column's declared
+│ Record the type of every     │    type (Int64, DateTime, etc.)
+│ column in the source table   │    from the source table's schema.
+│                              │    Stored for reapplication in
+└──────────────┬───────────────┘    Layer 3 step 3g.
+               │                        │
+               ▼                        │ (parked)
+┌──────────────────────────────┐        :
 │ Buffer + Add _UID            │    _UID is an auto-incrementing
 │ Read table once into memory  │    row number (0, 1, 2, ...) used
 │                              │    internally to track which source
@@ -402,9 +432,32 @@ OUTPUT from this group:
 
 **Why stops sort before starts at equal times:** If segment A ends at 09:00 and segment B begins at 09:00, processing the stop first removes A from the active list before B is added. This produces a clean handoff with no zero-length ghost segment at the boundary.
 
+#### Step 2d: Merge Consecutive Same-Winner Segments
+
+The sweep emits a new segment every time *any* event fires and time advances — even if the winning source row hasn't changed. This happens when a lower-priority segment starts or stops underneath the current winner.
+
+```text
+Example: B (rank 2) starts and stops while A (rank 3) is the only high-priority segment.
+
+  Segment A: [08:00 ────────────────── 10:00)  Rank 1
+  Segment B: [09:00 ──── 09:30)                Rank 3
+
+Sweep output (before merge):
+
+  [08:00-09:00]  R=1  ← A wins
+  [09:00-09:30]  R=1  ← A still wins (B started but lost)
+  [09:30-10:00]  R=1  ← A still wins (B stopped, nothing changed)
+
+After merge:
+
+  [08:00-10:00]  R=1  ← one row, same winner throughout
+```
+
+The merge pass walks the sweep output and combines adjacent segments that have the same winning source row (matched by internal UID, not just rank) into a single row. Duration is recalculated from the merged span. This keeps the output compact and free of noise caused by invisible lower-priority activity.
+
 ### Layer 3: Reassembly
 
-**What it does:** Expands the grouped results, rejoins your extra columns, and restores the original table shape.
+**What it does:** Expands the grouped results, rejoins your extra columns, restores the original table shape and types, and optionally filters gaps.
 
 ```text
 Squashed segments                    Sidecar (from Layer 1)
@@ -419,7 +472,13 @@ Squashed segments                    Sidecar (from Layer 1)
                        │
                        ▼
               ┌─────────────────────────────────┐
-              │ Left-Outer Join                  │
+              │ 3a. Expand grouped results       │
+              │ into a flat table                 │
+              └────────────┬────────────────────┘
+                           │
+                           ▼
+              ┌─────────────────────────────────┐
+              │ 3b. Left-Outer Join              │
               │ _SourceUID = _UID                │
               │                                  │
               │ Winning rows: extras filled in   │
@@ -429,15 +488,48 @@ Squashed segments                    Sidecar (from Layer 1)
                            │
                            ▼
               ┌─────────────────────────────────┐
-              │ Clean Up                         │
-              │ * Drop _UID and _SourceUID       │
-              │ * Reorder columns to match       │
-              │   original input schema          │
+              │ 3c. Rename Internals             │
+              │ _s_start → caller's StartCol     │
+              │ _s_stop  → caller's StopCol      │
+              │ _s_rank  → caller's RankCol      │
+              │ _s_dur   → caller's DurationCol  │
+              └────────────┬────────────────────┘
+                           │
+                           ▼
+              ┌─────────────────────────────────┐
+              │ 3d. Drop Internal Columns        │
+              │ Remove _UID and _SourceUID       │
+              └────────────┬────────────────────┘
+                           │
+                           ▼
+              ┌─────────────────────────────────┐
+              │ 3e. Restore Column Order         │
+              │ Reorder to match original        │
+              │ input table schema               │
+              └────────────┬────────────────────┘
+                           │
+                           ▼
+              ┌─────────────────────────────────┐
+              │ 3f. Filter Gaps (conditional)    │
+              │ If ShowGaps = false:             │
+              │   remove rows where Rank = 9999  │     Column types
+              │ If ShowGaps = true (default):    │     (from Layer 1)
+              │   keep all rows                  │         │
+              └────────────┬────────────────────┘         │
+                           │                              │
+                           ▼                              │
+              ┌─────────────────────────────────┐         │
+              │ 3g. Reapply Column Types ◄───────────────┘
+              │ Restore original types from      │
+              │ source table (Int64, DateTime,   │
+              │ Duration, etc.) so downstream    │
+              │ tools see correct types.         │
               └────────────┬────────────────────┘
                            │
                            ▼
                     Output Table
-              (same columns, same order)
+              (same columns, same order,
+               same types)
 ```
 
 ---
