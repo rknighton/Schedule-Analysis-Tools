@@ -17,8 +17,9 @@ A Power Query (M language) function that resolves overlapping schedule segments 
 9. [Worked Example: A Full Workday](#9-worked-example-a-full-workday)
 10. [Running the Test Harness](#10-running-the-test-harness)
 11. [Performance Tips](#11-performance-tips)
-12. [Troubleshooting](#12-troubleshooting)
-13. [Glossary](#13-glossary)
+12. [DST and Stop-Time Derivation](#12-dst-and-stop-time-derivation)
+13. [Troubleshooting](#13-troubleshooting)
+14. [Glossary](#14-glossary)
 
 ---
 
@@ -81,20 +82,28 @@ Each visible strip becomes one row in the output. If a section of the ruler has 
 ## 4. Parameters
 
 ```text
-fnSquashSchedule(SourceTable, EmpIDCol, TrackingDateCol, StartCol, StopCol, RankCol, DurationCol)
+fnSquashSchedule(SourceTable, EmpIDCol, TrackingDateCol, StartCol, StopCol, RankCol, DurationCol, optional Options)
 ```
 
 Every parameter after `SourceTable` is a **text string** containing the **name of a column** in your table. This lets the function work with whatever column names you have, so no renaming is required.
 
-| Parameter         | Type  | What It Means                                                                                                     |
-|-------------------|-------|-------------------------------------------------------------------------------------------------------------------|
-| `SourceTable`     | table | The table containing your schedule data.                                                                          |
-| `EmpIDCol`        | text  | Column that identifies the person or entity (e.g., `"EmployeeID"`).                                               |
-| `TrackingDateCol` | text  | Column that anchors rows to a calendar date (e.g., `"ShiftDate"`).                                                |
-| `StartCol`        | text  | Column holding each segment's start time (datetime values).                                                       |
-| `StopCol`         | text  | Column holding each segment's end time (datetime values).                                                         |
-| `RankCol`         | text  | Column containing priority numbers. **Lower = higher priority** (1 beats 5).                                      |
-| `DurationCol`     | text  | Column holding duration in minutes. Used by the auto-fix system in Layer 1 and recalculated for every output row. |
+| Parameter         | Type              | What It Means                                                                                                                               |
+|-------------------|-------------------|---------------------------------------------------------------------------------------------------------------------------------------------|
+| `SourceTable`     | table             | The table containing your schedule data.                                                                                                    |
+| `EmpIDCol`        | text              | Column that identifies the person or entity (e.g., `"EmployeeID"`).                                                                         |
+| `TrackingDateCol` | text              | Column that anchors rows to a calendar date (e.g., `"ShiftDate"`).                                                                          |
+| `StartCol`        | text              | Column holding each segment's start time (datetime values).                                                                                 |
+| `StopCol`         | text              | Column holding each segment's end time (datetime values). **Ignored during processing** — Stop is always derived from Start + Duration.     |
+| `RankCol`         | text              | Column containing priority numbers. Default: lower = higher priority (1 beats 5). Reversed with `RankMode = "max"`.                         |
+| `DurationCol`     | text              | Column holding duration in minutes. **Authoritative value** — used to derive Stop for every row, and recalculated for every output segment. |
+| `Options`         | record (optional) | Feature toggles. Omit entirely for defaults. See table below.                                                                               |
+
+### Options Record
+
+| Field      | Values                | Default  | Effect                                                                                         |
+|------------|-----------------------|----------|------------------------------------------------------------------------------------------------|
+| `RankMode` | `"min"` or `"max"`    | `"min"`  | `"min"`: lowest rank number wins. `"max"`: highest rank number wins.                           |
+| `ShowGaps` | `true` or `false`     | `true`   | `true`: gap rows (Rank=9999) appear in output. `false`: gap rows are filtered out.             |
 
 **Column names as text:** In the GUI, you reference a column by clicking it, which generates `[Start]`. When passing a column name as a function parameter in M, you write it as a quoted string: `"Start"`.
 
@@ -121,6 +130,7 @@ The query icon changes to **fx**, confirming Power Query recognises it as a call
 let
     Source = YourScheduleTable,
 
+    // Default behaviour: lowest rank wins, gap rows included
     Squashed = fnSquashSchedule(
         Source,
         "EmployeeID",
@@ -134,7 +144,28 @@ in
     Squashed
 ```
 
-Replace the quoted strings with your actual column names.
+**With options:**
+
+```powerquery
+let
+    Source = YourScheduleTable,
+
+    // Highest rank wins, gap rows suppressed
+    Squashed = fnSquashSchedule(
+        Source,
+        "EmployeeID",
+        "ShiftDate",
+        "Start",
+        "Stop",
+        "Priority",
+        "Duration_Minutes",
+        [RankMode = "max", ShowGaps = false]
+    )
+in
+    Squashed
+```
+
+Replace the quoted strings with your actual column names. The Options record is optional — omit it entirely to use the defaults.
 
 **From the invocation UI:** After adding the function, Power Query shows a panel where you can type parameter values and click Invoke. Useful for quick tests, but each invocation creates a new query, so it is not practical for production use.
 
@@ -169,9 +200,9 @@ The function processes your data through three distinct layers. Each layer has o
 │       └────────┬─────────┘    └───────────┬──────────┘              │
 │                │                          │ (held for Layer 3)       │
 │                ▼                          │                          │
-│  1c. Auto-Fix (Stop <= Start):           │                          │
-│       Duration > 0? ──→ Recalculate Stop │                          │
+│  1c. Duration Guard + Derive Stop:       │                          │
 │       Duration null/0? ─→ ERROR          │                          │
+│       Otherwise: Stop = Start + Duration │                          │
 │                │                          │                          │
 └────────────────┼──────────────────────────┼─────────────────────────┘
                  │                          │
@@ -214,7 +245,7 @@ The function processes your data through three distinct layers. Each layer has o
 
 ### Layer 1: Preparation
 
-**What it does:** Validates, buffers, splits, and repairs the input.
+**What it does:** Validates, buffers, splits, and derives Stop times from Duration.
 
 ```text
 Input Table
@@ -244,19 +275,25 @@ Input Table
         │               │ (parked)
         ▼               :
   ┌──────────────────────────────┐
-  │ Auto-Fix Check               │
-  │ For each row where           │
-  │ Stop <= Start:               │
-  │                              │
-  │  Duration > 0?               │
-  │   YES -> Stop = Start        │
-  │          + Duration minutes  │    Example: Start=09:00,
-  │          (silent fix)        │    Stop=09:00, Duration=60
-  │                              │    -> Stop becomes 10:00
-  │   NO  -> ERROR identifying   │
+  │ Duration Guard               │
+  │ Any row with Duration        │
+  │ null or <= 0?                │
+  │   YES -> ERROR identifying   │
   │          the bad row by      │
   │          EmpID, Date, Start, │
-  │          Stop, Duration      │
+  │          Duration            │
+  │   NO  -> continue            │
+  └──────────┬───────────────────┘
+             │
+             ▼
+  ┌──────────────────────────────┐
+  │ Derive Stop                  │
+  │ For EVERY row:               │
+  │   Stop = Start + Duration    │    Example: Start=09:00,
+  │                              │    Duration=60
+  │ The stored Stop column is    │    -> Stop becomes 10:00
+  │ ignored. Duration is the     │
+  │ authoritative value.         │    See § 12 for why.
   └──────────┬───────────────────┘
              │
              ▼
@@ -417,11 +454,13 @@ The output table has the exact same columns as your input, in the same order. He
 | Duration   | **Recalculated** from the actual slice length in minutes. Not copied from the source. Original durations would be wrong after segments are trimmed or split.                                   |
 | All others | Carried forward from whichever source row won this slice. For gap rows, these are all **null**.                                                                                                |
 
-**Gap rows** appear when a stretch of time has no source segment covering it. They exist only *between* segments. The function does not extend the timeline before the earliest start or after the latest stop. To eliminate gaps, add a low-priority umbrella segment spanning the full window (like "Work" with rank 10 in the worked example below), or filter them out:
+**Gap rows** appear when a stretch of time has no source segment covering it. They exist only *between* segments. The function does not extend the timeline before the earliest start or after the latest stop. To eliminate gaps, add a low-priority umbrella segment spanning the full window (like "Work" with rank 10 in the worked example below), pass `[ShowGaps = false]` in Options, or filter them out manually:
 
 ```powerquery
 Table.SelectRows(SquashedOutput, each [Rank] <> 9999)
 ```
+
+**Consecutive merging.** When multiple events start or stop without changing which source row is winning, the function merges those adjacent slices into a single output row. This keeps the output compact — you only see a new row when the winner actually changes.
 
 ---
 
@@ -506,10 +545,10 @@ The result is a **record** (a set of named fields). In the preview pane, each fi
 | 1    | Basic two-segment overlap                         | 2 rows: lower-rank segment trimmed                        |
 | 2    | Perfectly consecutive segments (no overlap)       | 2 rows: unchanged, no gaps                                |
 | 3    | Gap between two non-adjacent segments             | 3 rows: includes a gap row (Rank=9999)                    |
-| 4    | Stop equals Start with valid Duration             | 2 rows: auto-fix recalculates Stop                        |
+| 4    | Stop equals Start with valid Duration             | 2 rows: Stop derived from Start + Duration                |
 | 5    | Three segments overlapping at the same start time | 3 rows: each rank wins its slice                          |
 | 6    | Extra columns survive the round trip              | 3 rows: SegmentName/CostCode intact, null on gap          |
-| 7    | Stop before Start with zero Duration              | Error cell (intentional, unfixable data)                  |
+| 7    | Zero Duration                                     | Error cell (intentional, Duration must be > 0)            |
 | 8    | Complex real-world day with 8 segments            | 12 rows, total duration = 600 minutes                     |
 
 Case 7 appears as an error in the result record. That is correct. The function found data it cannot repair and tells you exactly which row is the problem.
@@ -524,25 +563,64 @@ Case 7 appears as an error in the result record. That is correct. The function f
 
 ---
 
-## 12. Troubleshooting
+## 12. DST and Stop-Time Derivation
+
+### Why Stop times are derived, not trusted
+
+The function **ignores the stored Stop column** and always computes Stop as `Start + Duration` (in minutes). The stored Stop value is kept in the table for reference but plays no role in the squash logic.
+
+This is not a workaround — it is by design. Duration is a plain number of scheduled minutes, which makes it immune to clock manipulation. Stop times are clock readings, and clocks lie twice a year.
+
+### How DST breaks stored Stop times
+
+Daylight Saving Time has two transitions. Both can corrupt stored Stop times while leaving Duration untouched.
+
+**Spring Forward** — the clock skips an hour (e.g., 2:00 AM jumps to 3:00 AM). A 30-minute shift starting at 1:45 AM should end at 2:15 AM on the wall clock, but 2:15 AM never existed that day. Some systems store 3:15 AM, others store 2:15 AM anyway. Either way the stored Stop may not match what you expect, but `1:45 + 30 min = 2:15` in naive datetime arithmetic is consistent and keeps overlap detection correct.
+
+**Fall Back** — the clock repeats an hour (e.g., 2:00 AM rewinds to 1:00 AM). A 30-minute shift starting at 1:45 AM (the second occurrence) that should end at 2:15 AM can be stored as 1:15 AM — because the clock went 1:45 → 2:00 → 1:00 → 1:15. This produces the classic `Stop < Start` inversion. Using `1:45 + 30 min = 2:15` eliminates the inversion entirely.
+
+### Why naive datetime arithmetic is correct here
+
+Power Query's `datetime` type has no timezone awareness. Adding 30 minutes to 1:45 AM always gives 2:15 AM — it does not consult any timezone database or DST schedule. For scheduling data where Duration means "scheduled minutes of work," this is the right behavior. The function only needs to answer "does interval A overlap interval B?" and since all rows in a group use the same naive clock, their relative positions are preserved.
+
+### Known limitation: ambiguous times during Fall Back
+
+During the repeated hour, two genuinely different events can produce identical `datetime` values. For example, a break at the first 1:15 AM and a meeting at the second 1:15 AM would both be stored as `Start = 1:15 AM, Duration = 30`. These are byte-for-byte identical rows.
+
+No downstream algorithm can distinguish them because the source system discarded the "which occurrence" information when it stored a bare `datetime` instead of a `datetimezone` (datetime with UTC offset).
+
+**Practical impact:** This requires a single employee to have two separate events that both fall within the 1:00–2:00 AM repeated window on the same tracking date. In most scheduling environments this is extremely unlikely. Over any meaningful volume of data, the occasional ambiguity in a single DST hour per year is negligible.
+
+**Mitigation options:**
+
+1. **Accept the limitation.** For bulk analysis over weeks, months, or years, one ambiguous hour per year is statistical noise.
+2. **Fix at the source.** If the scheduling system can store `datetimezone` values (datetime with UTC offset) instead of bare `datetime`, the ambiguity disappears entirely.
+
+### Cross-timezone data
+
+If the source system normalizes all times to a single timezone (e.g., EST) before the data reaches you, the normalization already resolved any cross-timezone ambiguity upstream. The function receives a consistent clock and `Start + Duration` works correctly. The DST concern only applies to the timezone the data is expressed in — if that timezone observes DST, the scenarios above apply to those transition hours.
+
+---
+
+## 13. Troubleshooting
 
 **"Missing required columns" error.** A column name string you passed does not match any column in your table. M is case-sensitive: `"Start"` and `"start"` are different names.
 
-**"Cannot auto-correct row" error.** A row has Stop at or before Start, and its Duration is null or zero. The error message identifies the row by EmpID, Date, Start, Stop, and Duration. Fix the data at the source.
+**"Row has null or non-positive Duration" error.** Every row must have a Duration greater than zero. The function derives all Stop times from Start + Duration, so a missing or invalid Duration is unrecoverable. The error message identifies the row by EmpID, Date, Start, and Duration. Fix the data at the source.
 
-**Unexpected gap rows in output.** Your source data does not fully cover the timeline. Add a low-priority umbrella segment spanning the full window, or filter gap rows out (see the code snippet in Section 8).
+**Unexpected gap rows in output.** Your source data does not fully cover the timeline. Add a low-priority umbrella segment spanning the full window, pass `[ShowGaps = false]` to suppress them, or filter gap rows out manually (see the code snippet in Section 8).
 
 **Duration totals seem wrong.** Output durations are recalculated from actual slice lengths. If your total does not match the expected span, check whether gap rows are adding uncovered time to the sum.
 
 ---
 
-## 13. Glossary
+## 14. Glossary
 
 | Term                      | Meaning                                                                                                            |
 |---------------------------|--------------------------------------------------------------------------------------------------------------------|
 | **M**                     | The programming language behind Power Query. Every GUI step generates M code.                                      |
 | **Segment**               | A single row of schedule data, representing one block of time with a start, stop, and category.                    |
-| **Rank**                  | A priority number. Lower rank = higher priority. Rank 1 always wins over rank 2.                                   |
+| **Rank**                  | A priority number. By default lower rank = higher priority (1 wins over 2). Reversed with `RankMode = "max"`.      |
 | **Squash**                | Resolving overlapping segments into a flat, non-overlapping timeline.                                              |
 | **Gap row**               | An output row representing uncovered time. Rank = 9999, extra columns are null.                                    |
 | **Sidecar**               | The extra columns in your table beyond the six required ones. Split off during processing and rejoined at the end. |
